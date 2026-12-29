@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 import importlib.util
 import os
 import re
@@ -14,15 +15,36 @@ from fastapi.responses import StreamingResponse
 import httpx
 import yt_dlp
 
-app = FastAPI()
-
 COOKIES_PATH = "/tmp/cookies.txt"
 TRACK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
+REQ_RANGE_RE = re.compile(r"^bytes=(\d+)-(\d*)$", re.IGNORECASE)
+CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+
 CACHE_TTL_SECONDS = 1800
 MAX_CACHE_ITEMS = 150
+UPSTREAM_CHUNK_BYTES = 1_572_864  # 1.5 MB per upstream request to avoid CDN throttling
 
 _INFO_CACHE: dict[str, tuple[float, dict]] = {}
 _CACHE_LOCK = threading.Lock()
+HTTP_CLIENT: httpx.AsyncClient | None = None
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global HTTP_CLIENT
+    HTTP_CLIENT = httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=12.0, read=25.0, write=25.0, pool=12.0),
+        limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
+        follow_redirects=True,
+    )
+    try:
+        yield
+    finally:
+        await HTTP_CLIENT.aclose()
+        HTTP_CLIENT = None
+
+
+app = FastAPI(lifespan=lifespan)
 
 
 class CaptureLogger:
@@ -32,9 +54,7 @@ class CaptureLogger:
 
     def _add(self, level: str, msg: str) -> None:
         text = str(msg).strip()
-        if not text:
-            return
-        if len(self.messages) < self.limit:
+        if text and len(self.messages) < self.limit:
             self.messages.append(f"[{level}] {text}")
 
     def debug(self, msg: str) -> None:
@@ -89,6 +109,12 @@ def load_cookies_from_env() -> str | None:
 
 DENO_BIN = find_deno_executable()
 ACTIVE_COOKIES = load_cookies_from_env()
+
+
+def get_http_client() -> httpx.AsyncClient:
+    if HTTP_CLIENT is None:
+        raise HTTPException(status_code=503, detail="HTTP client not initialized")
+    return HTTP_CLIENT
 
 
 def validate_track_id(track_id: str) -> str:
@@ -254,7 +280,6 @@ def get_track_info(
             or {}
         )
 
-    # Only cache extractions that actually produced usable audio candidates.
     if build_audio_candidates(info):
         with _CACHE_LOCK:
             if len(_INFO_CACHE) >= MAX_CACHE_ITEMS:
@@ -291,6 +316,43 @@ def get_base_url(request: Request) -> str:
     return f"{proto}://{host}".rstrip("/")
 
 
+async def open_upstream_stream(
+    clean_id: str,
+    itag: str | None,
+    method: str,
+    range_header: str | None,
+) -> tuple[httpx.Response, dict]:
+    client = get_http_client()
+    for attempt in (0, 1):
+        info = await asyncio.to_thread(get_track_info, clean_id, attempt == 1)
+        candidates = build_audio_candidates(info)
+        if not candidates:
+            raise HTTPException(status_code=404, detail="No usable audio streams available")
+
+        candidate = pick_candidate(candidates, itag)
+        headers = dict(candidate["http_headers"])
+        headers["Accept-Encoding"] = "identity"
+        if range_header:
+            headers["Range"] = range_header
+
+        try:
+            req = client.build_request(method, candidate["url"], headers=headers)
+            resp = await client.send(req, stream=True)
+        except httpx.HTTPError as e:
+            if attempt == 0:
+                continue
+            raise HTTPException(status_code=502, detail=f"Upstream connection failed: {e}")
+
+        if resp.status_code in (403, 410) and attempt == 0:
+            await resp.aclose()
+            clear_track_cache(clean_id)
+            continue
+
+        return resp, candidate
+
+    raise HTTPException(status_code=502, detail="Failed to reach upstream audio host")
+
+
 @app.get("/")
 def health():
     version = getattr(getattr(yt_dlp, "version", None), "__version__", "unknown")
@@ -301,6 +363,7 @@ def health():
         "deno_pkg_installed": importlib.util.find_spec("deno") is not None,
         "cookies_loaded": bool(ACTIVE_COOKIES and os.path.exists(ACTIVE_COOKIES)),
         "proxy_enabled": True,
+        "chunked_proxy": True,
     }
 
 
@@ -397,82 +460,155 @@ def streams(track_id: str, request: Request, direct: bool = False):
 @app.api_route("/proxy/{track_id}", methods=["GET", "HEAD"])
 async def proxy_audio(track_id: str, request: Request, itag: str | None = None):
     clean_id = validate_track_id(track_id)
-    upstream_method = "HEAD" if request.method == "HEAD" else "GET"
     req_range = request.headers.get("range")
 
-    for attempt in (0, 1):
-        try:
-            info = await asyncio.to_thread(get_track_info, clean_id, attempt == 1)
-        except Exception as e:
-            traceback.print_exc()
-            raise HTTPException(status_code=500, detail=str(e))
-
-        candidates = build_audio_candidates(info)
-        if not candidates:
-            raise HTTPException(status_code=404, detail="No usable audio streams available")
-
-        candidate = pick_candidate(candidates, itag)
-        upstream_headers = dict(candidate["http_headers"])
-        upstream_headers["Accept-Encoding"] = "identity"
-        if req_range:
-            upstream_headers["Range"] = req_range
-
-        client = httpx.AsyncClient(
-            timeout=httpx.Timeout(connect=12.0, read=30.0, write=30.0, pool=12.0),
-            follow_redirects=True,
-        )
-        try:
-            req = client.build_request(upstream_method, candidate["url"], headers=upstream_headers)
-            resp = await client.send(req, stream=True)
-        except httpx.HTTPError as e:
-            await client.aclose()
-            raise HTTPException(status_code=502, detail=f"Upstream connection failed: {e}")
-
-        if resp.status_code in (403, 410) and attempt == 0:
-            await resp.aclose()
-            await client.aclose()
-            clear_track_cache(clean_id)
-            continue
-
+    # HEAD or uncommon suffix/multi-range requests pass through directly.
+    parsed_range = REQ_RANGE_RE.match(req_range.strip()) if req_range else None
+    if request.method == "HEAD" or (req_range and not parsed_range):
+        resp, candidate = await open_upstream_stream(clean_id, itag, request.method, req_range)
         if resp.status_code >= 400:
             status = resp.status_code
             await resp.aclose()
-            await client.aclose()
             raise HTTPException(status_code=status, detail=f"Upstream audio host returned HTTP {status}")
 
-        resp_headers: dict[str, str] = {"cache-control": "no-store"}
-        for h in ("content-length", "content-range", "accept-ranges"):
-            val = resp.headers.get(h)
-            if val:
-                resp_headers[h] = val
-        resp_headers.setdefault("accept-ranges", "bytes")
-
+        resp_headers = {"cache-control": "no-store", "accept-ranges": "bytes"}
+        for h in ("content-length", "content-range"):
+            if resp.headers.get(h):
+                resp_headers[h] = resp.headers[h]
         raw_ct = resp.headers.get("content-type") or candidate["mimeType"]
         media_type = raw_ct.split(";")[0].strip() or candidate["mimeType"]
 
         if request.method == "HEAD":
             status = resp.status_code
             await resp.aclose()
-            await client.aclose()
             return Response(status_code=status, headers=resp_headers, media_type=media_type)
 
-        async def stream_body():
+        async def passthrough_body():
             try:
                 async for chunk in resp.aiter_bytes(chunk_size=65536):
                     if chunk:
                         yield chunk
             finally:
                 await resp.aclose()
-                await client.aclose()
 
         return StreamingResponse(
-            stream_body(),
+            passthrough_body(),
             status_code=resp.status_code,
             headers=resp_headers,
             media_type=media_type,
         )
 
-    raise HTTPException(status_code=502, detail="Failed to stream audio after refresh")
+    req_start = int(parsed_range.group(1)) if parsed_range else 0
+    req_end = int(parsed_range.group(2)) if (parsed_range and parsed_range.group(2)) else None
+    if req_end is not None and req_end < req_start:
+        raise HTTPException(status_code=416, detail="Invalid Range header")
+
+    first_chunk_end = (
+        min(req_end, req_start + UPSTREAM_CHUNK_BYTES - 1)
+        if req_end is not None
+        else req_start + UPSTREAM_CHUNK_BYTES - 1
+    )
+
+    first_resp, candidate = await open_upstream_stream(
+        clean_id, itag, "GET", f"bytes={req_start}-{first_chunk_end}"
+    )
+
+    if first_resp.status_code >= 400:
+        status = first_resp.status_code
+        await first_resp.aclose()
+        raise HTTPException(status_code=status, detail=f"Upstream audio host returned HTTP {status}")
+
+    raw_ct = first_resp.headers.get("content-type") or candidate["mimeType"]
+    media_type = raw_ct.split(";")[0].strip() or candidate["mimeType"]
+    cr_match = CONTENT_RANGE_RE.match(first_resp.headers.get("content-range", "").strip())
+
+    # If upstream ignored Range (returned 200) or omitted total size, stream it as-is.
+    if first_resp.status_code != 206 or not cr_match or cr_match.group(3) == "*":
+        resp_headers = {"cache-control": "no-store", "accept-ranges": "bytes"}
+        for h in ("content-length", "content-range"):
+            if first_resp.headers.get(h):
+                resp_headers[h] = first_resp.headers[h]
+
+        async def single_body():
+            try:
+                async for chunk in first_resp.aiter_bytes(chunk_size=65536):
+                    if chunk:
+                        yield chunk
+            finally:
+                await first_resp.aclose()
+
+        return StreamingResponse(
+            single_body(),
+            status_code=first_resp.status_code,
+            headers=resp_headers,
+            media_type=media_type,
+        )
+
+    upstream_start = int(cr_match.group(1))
+    total_size = int(cr_match.group(3))
+    final_end = min(req_end, total_size - 1) if req_end is not None else total_size - 1
+    total_to_send = max(0, final_end - upstream_start + 1)
+
+    if req_range:
+        out_status = 206
+        out_headers = {
+            "cache-control": "no-store",
+            "accept-ranges": "bytes",
+            "content-range": f"bytes {upstream_start}-{final_end}/{total_size}",
+            "content-length": str(total_to_send),
+        }
+    else:
+        out_status = 200
+        out_headers = {
+            "cache-control": "no-store",
+            "accept-ranges": "bytes",
+            "content-length": str(total_to_send),
+        }
+
+    async def chunked_stream_body():
+        cursor = upstream_start
+        remaining = total_to_send
+        current_resp: httpx.Response | None = first_resp
+
+        try:
+            while remaining > 0:
+                if current_resp is None:
+                    next_end = min(final_end, cursor + UPSTREAM_CHUNK_BYTES - 1)
+                    current_resp, _ = await open_upstream_stream(
+                        clean_id, itag, "GET", f"bytes={cursor}-{next_end}"
+                    )
+                    if current_resp.status_code >= 400:
+                        break
+
+                got_bytes = 0
+                try:
+                    async for data in current_resp.aiter_bytes(chunk_size=65536):
+                        if not data:
+                            continue
+                        if len(data) > remaining:
+                            data = data[:remaining]
+                        got_bytes += len(data)
+                        cursor += len(data)
+                        remaining -= len(data)
+                        yield data
+                        if remaining <= 0:
+                            break
+                finally:
+                    await current_resp.aclose()
+                    current_resp = None
+
+                if got_bytes == 0:
+                    break
+        finally:
+            if current_resp is not None:
+                await current_resp.aclose()
+
+    return StreamingResponse(
+        chunked_stream_body(),
+        status_code=out_status,
+        headers=out_headers,
+        media_type=media_type,
+    )
 
 
 @app.get("/debug/{track_id}")
