@@ -22,7 +22,7 @@ CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
 
 CACHE_TTL_SECONDS = 1800
 MAX_CACHE_ITEMS = 150
-UPSTREAM_CHUNK_BYTES = 1_572_864  # 1.5 MB per upstream request to avoid CDN throttling
+UPSTREAM_CHUNK_BYTES = 1_572_864  # 1.5 MB per upstream chunk to avoid CDN throttling
 
 _INFO_CACHE: dict[str, tuple[float, dict]] = {}
 _CACHE_LOCK = threading.Lock()
@@ -171,10 +171,11 @@ def clear_track_cache(track_id: str) -> None:
         _INFO_CACHE.pop(track_id, None)
 
 
-def build_audio_candidates(info: dict | None) -> list[dict]:
+def build_audio_candidates(info: dict | None, prefer_codec: str = "opus") -> list[dict]:
     seen_itags: set[str] = set()
     audio_only: list[dict] = []
     muxed_fallback: list[dict] = []
+    prefer_aac = prefer_codec.strip().lower() == "aac"
 
     for f in (info or {}).get("formats", []) or []:
         url = f.get("url")
@@ -195,12 +196,12 @@ def build_audio_candidates(info: dict | None) -> list[dict]:
 
         acodec = str(f.get("acodec") or "")
         if is_audio_only:
-            if ext in ("m4a", "mp4") or "mp4a" in acodec.lower():
-                mime_type = "audio/mp4"
-                mime_priority = 0
-            elif ext == "webm" or "opus" in acodec.lower():
+            if ext == "webm" or "opus" in acodec.lower():
                 mime_type = "audio/webm"
-                mime_priority = 1
+                mime_priority = 1 if prefer_aac else 0
+            elif ext in ("m4a", "mp4") or "mp4a" in acodec.lower():
+                mime_type = "audio/mp4"
+                mime_priority = 0 if prefer_aac else 1
             else:
                 mime_type = f"audio/{ext}"
                 mime_priority = 2
@@ -234,7 +235,7 @@ def build_audio_candidates(info: dict | None) -> list[dict]:
             "mimeType": mime_type,
             "mime_priority": mime_priority,
             "bitrate": bitrate,
-            "codec": acodec or "mp4a.40.2",
+            "codec": acodec or ("opus" if mime_type == "audio/webm" else "mp4a.40.2"),
             "quality": f"{max(1, round(bitrate / 1000))} kbps",
             "sampleRate": f.get("asr"),
             "http_headers": safe_headers,
@@ -249,7 +250,6 @@ def build_audio_candidates(info: dict | None) -> list[dict]:
     candidates.sort(
         key=lambda c: (
             c["mime_priority"],
-            0 if 96000 <= c["bitrate"] <= 200000 else 1,
             -c["bitrate"],
         )
     )
@@ -364,6 +364,7 @@ def health():
         "cookies_loaded": bool(ACTIVE_COOKIES and os.path.exists(ACTIVE_COOKIES)),
         "proxy_enabled": True,
         "chunked_proxy": True,
+        "opus_first": True,
     }
 
 
@@ -397,12 +398,17 @@ def search(q: str = Query(...), filter: str = "music_songs"):
 
 
 @app.get("/streams/{track_id}")
-def streams(track_id: str, request: Request, direct: bool = False):
+def streams(
+    track_id: str,
+    request: Request,
+    direct: bool = False,
+    prefer: str = "opus",
+):
     clean_id = validate_track_id(track_id)
     cap = CaptureLogger(limit=40)
     try:
         info = get_track_info(clean_id, logger=cap)
-        candidates = build_audio_candidates(info)
+        candidates = build_audio_candidates(info, prefer_codec=prefer)
         if not candidates:
             warnings_or_errors = [
                 m for m in cap.messages if m.startswith(("[warning]", "[error]"))
@@ -429,6 +435,7 @@ def streams(track_id: str, request: Request, direct: bool = False):
                     "bitrate": c["bitrate"],
                     "codec": c["codec"],
                     "quality": c["quality"],
+                    "sampleRate": c["sampleRate"],
                     "itag": c["itag"],
                     "proxied": True,
                 })
@@ -440,6 +447,7 @@ def streams(track_id: str, request: Request, direct: bool = False):
                 "bitrate": c["bitrate"],
                 "codec": c["codec"],
                 "quality": c["quality"],
+                "sampleRate": c["sampleRate"],
                 "itag": c["itag"],
                 "proxied": False,
             })
@@ -462,7 +470,6 @@ async def proxy_audio(track_id: str, request: Request, itag: str | None = None):
     clean_id = validate_track_id(track_id)
     req_range = request.headers.get("range")
 
-    # HEAD or uncommon suffix/multi-range requests pass through directly.
     parsed_range = REQ_RANGE_RE.match(req_range.strip()) if req_range else None
     if request.method == "HEAD" or (req_range and not parsed_range):
         resp, candidate = await open_upstream_stream(clean_id, itag, request.method, req_range)
@@ -522,7 +529,6 @@ async def proxy_audio(track_id: str, request: Request, itag: str | None = None):
     media_type = raw_ct.split(";")[0].strip() or candidate["mimeType"]
     cr_match = CONTENT_RANGE_RE.match(first_resp.headers.get("content-range", "").strip())
 
-    # If upstream ignored Range (returned 200) or omitted total size, stream it as-is.
     if first_resp.status_code != 206 or not cr_match or cr_match.group(3) == "*":
         resp_headers = {"cache-control": "no-store", "accept-ranges": "bytes"}
         for h in ("content-length", "content-range"):
@@ -612,7 +618,7 @@ async def proxy_audio(track_id: str, request: Request, itag: str | None = None):
 
 
 @app.get("/debug/{track_id}")
-def debug_formats(track_id: str):
+def debug_formats(track_id: str, prefer: str = "opus"):
     clean_id = validate_track_id(track_id)
     cap = CaptureLogger(limit=100)
     version = getattr(getattr(yt_dlp, "version", None), "__version__", "unknown")
@@ -633,10 +639,11 @@ def debug_formats(track_id: str):
             "vcodec": f.get("vcodec"),
             "acodec": f.get("acodec"),
             "abr": f.get("abr"),
+            "asr": f.get("asr"),
         }
         for f in ((info or {}).get("formats") or [])
     ]
-    candidates = build_audio_candidates(info)
+    candidates = build_audio_candidates(info, prefer_codec=prefer)
     return {
         "yt_dlp": version,
         "deno_bin": DENO_BIN,
@@ -649,7 +656,9 @@ def debug_formats(track_id: str):
             {
                 "itag": candidates[0]["itag"],
                 "mimeType": candidates[0]["mimeType"],
+                "codec": candidates[0]["codec"],
                 "bitrate": candidates[0]["bitrate"],
+                "sampleRate": candidates[0]["sampleRate"],
                 "muxed": candidates[0]["muxed"],
             }
             if candidates
